@@ -729,6 +729,12 @@ impl DeleteLog {
         Ok(())
     }
 
+    /// Fails the log for good: a caller found the namespace in a state the
+    /// log cannot vouch for (a half-built `<tx>` it could not remove).
+    pub(super) fn poison(&self, err: &io::Error) {
+        self.fail(err);
+    }
+
     fn fail(&self, err: &io::Error) {
         let mut append = self.append.lock();
         if append.failed.is_none() {

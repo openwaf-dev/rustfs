@@ -1863,6 +1863,76 @@ fn rmdir_child_dir(_dir_fd: Option<&std::fs::File>, _child_name: &str, fallback_
     std::fs::remove_dir(fallback_path)
 }
 
+/// Builds a logged delete's `<tx>` directly inside the object directory: the
+/// backup of `xl.meta` (a link when possible), `TARGET` and `PREPARED`, all
+/// unsynced (the durable INTENT stands in for them). On failure the partial
+/// `<tx>` is removed and the removal synced while the key's lock is still
+/// held, so a later replay never finds a half-built `<tx>` it would not
+/// rebuild; if that cleanup fails the log is failed (fail-stop).
+#[cfg(unix)]
+#[expect(clippy::too_many_arguments)]
+fn build_transaction_dir_in_place(
+    object_dir_fd: &std::fs::File,
+    object_dir: &Path,
+    tx_name: &str,
+    destination: &Path,
+    original: &[u8],
+    target: Option<&[u8]>,
+    prepared: &[u8],
+    log: &delete_log::DeleteLog,
+) -> std::io::Result<std::fs::File> {
+    rustix::fs::mkdirat(object_dir_fd, tx_name, rustix::fs::Mode::from_raw_mode(0o700)).map_err(std::io::Error::from)?;
+    let built = (|| {
+        let dir = open_child_dir_fd(Some(object_dir_fd), tx_name, destination)
+            .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, "delete transaction directory vanished while built"))?;
+        if link_child_files_in_dirs(
+            Some(object_dir_fd),
+            STORAGE_FORMAT_FILE,
+            object_dir,
+            Some(&dir),
+            STORAGE_FORMAT_FILE_BACKUP,
+            destination,
+        )
+        .is_err()
+        {
+            create_and_write_child_file_in_dir(Some(&dir), STORAGE_FORMAT_FILE_BACKUP, destination, original)?;
+        }
+        for (name, bytes) in [(TARGET, target), (PREPARED, Some(prepared))] {
+            if let Some(bytes) = bytes {
+                create_and_write_child_file_in_dir(Some(&dir), name, destination, bytes)?;
+            }
+        }
+        #[cfg(test)]
+        preparation_io_fault::run(destination)?;
+        Ok(dir)
+    })();
+    if built.is_err() {
+        let cleaned = std::fs::remove_dir_all(destination)
+            .or_else(|err| if err.kind() == ErrorKind::NotFound { Ok(()) } else { Err(err) })
+            .and_then(|()| os::fsync_directory_handle_std(object_dir, Some(object_dir_fd)));
+        if let Err(err) = cleaned {
+            log.poison(&err);
+        }
+    }
+    built
+}
+
+#[cfg(not(unix))]
+#[expect(clippy::too_many_arguments)]
+fn build_transaction_dir_in_place(
+    _object_dir_fd: &std::fs::File,
+    _object_dir: &Path,
+    _tx_name: &str,
+    _destination: &Path,
+    _original: &[u8],
+    _target: Option<&[u8]>,
+    _prepared: &[u8],
+    _log: &delete_log::DeleteLog,
+) -> std::io::Result<std::fs::File> {
+    // Unreachable: without unix there is no object directory handle, so every delete is staged.
+    Err(std::io::Error::new(ErrorKind::Unsupported, "in-place delete transactions need unix"))
+}
+
 const PREPARED_DELETE_RECEIPTS_PER_SHARD: usize = 64;
 
 static PREPARED_DELETE_RECEIPTS: std::sync::LazyLock<os::ShardedPathCache<PreparedDeleteReceiptEntry>> =
@@ -3970,66 +4040,7 @@ impl LocalDisk {
                 // With the INTENT durable, replay restores every state these
                 // barriers protect; COMMIT then stands in for the receipt's.
                 let barrier = sync && !logged;
-                let (staged, rollback_dir_fd) = reserve.retry_after_enospc(|| {
-                    let staged = match tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root) {
-                        Ok(dir) => dir,
-                        Err(err) if err.kind() == ErrorKind::NotFound => {
-                            std::fs::create_dir_all(&staging_root)?;
-                            tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root)?
-                        }
-                        Err(err) => return Err(err),
-                    };
-                    let staged_dir = staged.path().to_path_buf();
-                    #[cfg(unix)]
-                    let rollback_dir_fd = open_dir_fd(&staged_dir).ok().map(Arc::new);
-                    #[cfg(not(unix))]
-                    let rollback_dir_fd: Option<Arc<std::fs::File>> = None;
-                    if link_child_files_in_dirs(
-                        file_path_dir.as_deref(),
-                        STORAGE_FORMAT_FILE,
-                        &file_path,
-                        rollback_dir_fd.as_deref(),
-                        STORAGE_FORMAT_FILE_BACKUP,
-                        &staged_dir,
-                    )
-                    .is_err()
-                    {
-                        let file = create_and_write_child_file_in_dir(
-                            rollback_dir_fd.as_deref(),
-                            STORAGE_FORMAT_FILE_BACKUP,
-                            &staged_dir,
-                            &buf,
-                        )?;
-                        if barrier && !buf.is_empty() {
-                            file.sync_data()?;
-                        }
-                    }
-                    let mut written_files = Vec::with_capacity(2);
-                    for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
-                        let Some(bytes) = bytes else {
-                            continue;
-                        };
-                        let file = create_and_write_child_file_in_dir(rollback_dir_fd.as_deref(), name, &staged_dir, bytes)?;
-                        if barrier && !bytes.is_empty() {
-                            written_files.push(file);
-                        }
-                    }
-                    // Barriers 1 and 2 guard the same step: the journal files
-                    // and the directory that holds them, all before the
-                    // directory is published.
-                    let mut barriers: Vec<os::StepBarrier<'_>> = written_files
-                        .iter()
-                        .map(|file| Box::new(move || file.sync_data()) as os::StepBarrier<'_>)
-                        .collect();
-                    if barrier {
-                        let (dir, opened) = (&staged_dir, rollback_dir_fd.as_deref());
-                        barriers.push(Box::new(move || os::fsync_directory_handle_std(dir, opened)));
-                    }
-                    os::run_step_barriers(barriers)?;
-                    #[cfg(test)]
-                    preparation_io_fault::run(&destination)?;
-                    Ok((staged, rollback_dir_fd))
-                })?;
+
                 let tx_name = transaction.to_string();
                 if !destination_missing {
                     match std::fs::symlink_metadata(&destination) {
@@ -4046,13 +4057,105 @@ impl LocalDisk {
                         Err(err) => return Err(err),
                     }
                 }
-                let staged_dir = staged.keep();
-                os::record_native_publication(&destination);
-                if let Err(err) = reserve
-                    .retry_after_enospc(|| rename_into_dir_fd(&staged_dir, file_path_dir.as_deref(), &tx_name, &destination))
-                {
-                    let _ = std::fs::remove_dir_all(&staged_dir);
-                    return Err(err);
+                // A logged delete builds `<tx>` in place instead of staging it
+                // and renaming it in: replay replaces a half-built `<tx>`
+                // (`rebuild_transaction`) and every other actor takes this
+                // key's lock (and with it the handover) first, so nothing
+                // needs the atomic publication. Staging costs a mkdir in the
+                // shared staging directory and a cross-directory rename, and
+                // both serialize concurrent deletes in the kernel (that
+                // directory's lock and the filesystem-wide rename mutex).
+                let (staged, rollback_dir_fd) = match (logged, file_path_dir.as_deref(), &delete_log) {
+                    (true, Some(object_dir_fd), Some(log)) => {
+                        os::record_native_publication(&destination);
+                        let dir = reserve.retry_after_enospc(|| {
+                            build_transaction_dir_in_place(
+                                object_dir_fd,
+                                &file_path,
+                                &tx_name,
+                                &destination,
+                                &buf,
+                                target.as_deref(),
+                                &journal_raw,
+                                log,
+                            )
+                        })?;
+                        (None, Some(Arc::new(dir)))
+                    }
+                    _ => {
+                        let (staged, rollback_dir_fd) = reserve.retry_after_enospc(|| {
+                            let staged = match tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root) {
+                                Ok(dir) => dir,
+                                Err(err) if err.kind() == ErrorKind::NotFound => {
+                                    std::fs::create_dir_all(&staging_root)?;
+                                    tempfile::Builder::new().prefix("delete-prep-").tempdir_in(&staging_root)?
+                                }
+                                Err(err) => return Err(err),
+                            };
+                            let staged_dir = staged.path().to_path_buf();
+                            #[cfg(unix)]
+                            let rollback_dir_fd = open_dir_fd(&staged_dir).ok().map(Arc::new);
+                            #[cfg(not(unix))]
+                            let rollback_dir_fd: Option<Arc<std::fs::File>> = None;
+                            if link_child_files_in_dirs(
+                                file_path_dir.as_deref(),
+                                STORAGE_FORMAT_FILE,
+                                &file_path,
+                                rollback_dir_fd.as_deref(),
+                                STORAGE_FORMAT_FILE_BACKUP,
+                                &staged_dir,
+                            )
+                            .is_err()
+                            {
+                                let file = create_and_write_child_file_in_dir(
+                                    rollback_dir_fd.as_deref(),
+                                    STORAGE_FORMAT_FILE_BACKUP,
+                                    &staged_dir,
+                                    &buf,
+                                )?;
+                                if barrier && !buf.is_empty() {
+                                    file.sync_data()?;
+                                }
+                            }
+                            let mut written_files = Vec::with_capacity(2);
+                            for (name, bytes) in [(TARGET, target.as_deref()), (PREPARED, Some(journal_raw.as_slice()))] {
+                                let Some(bytes) = bytes else {
+                                    continue;
+                                };
+                                let file =
+                                    create_and_write_child_file_in_dir(rollback_dir_fd.as_deref(), name, &staged_dir, bytes)?;
+                                if barrier && !bytes.is_empty() {
+                                    written_files.push(file);
+                                }
+                            }
+                            // Barriers 1 and 2 guard the same step: the journal
+                            // files and the directory that holds them, all before
+                            // the directory is published.
+                            let mut barriers: Vec<os::StepBarrier<'_>> = written_files
+                                .iter()
+                                .map(|file| Box::new(move || file.sync_data()) as os::StepBarrier<'_>)
+                                .collect();
+                            if barrier {
+                                let (dir, opened) = (&staged_dir, rollback_dir_fd.as_deref());
+                                barriers.push(Box::new(move || os::fsync_directory_handle_std(dir, opened)));
+                            }
+                            os::run_step_barriers(barriers)?;
+                            #[cfg(test)]
+                            preparation_io_fault::run(&destination)?;
+                            Ok((staged, rollback_dir_fd))
+                        })?;
+                        (Some(staged), rollback_dir_fd)
+                    }
+                };
+                if let Some(staged) = staged {
+                    let staged_dir = staged.keep();
+                    os::record_native_publication(&destination);
+                    if let Err(err) = reserve
+                        .retry_after_enospc(|| rename_into_dir_fd(&staged_dir, file_path_dir.as_deref(), &tx_name, &destination))
+                    {
+                        let _ = std::fs::remove_dir_all(&staged_dir);
+                        return Err(err);
+                    }
                 }
                 let old_data_path = old_dir
                     .map(|uuid| (uuid.to_string(), file_path.join(uuid.to_string())))
@@ -10430,6 +10533,56 @@ mod tests {
             }
             assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("unchanged metadata"), original);
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn logged_fused_delete_builds_its_transaction_in_place_and_removes_a_failed_one() {
+        crate::disk::local::force_delete_log_for_test(true);
+        let (_temp, disk, info, _) = fixture().await;
+        crate::disk::local::force_delete_log_for_test(false);
+        let root = disk.io_get_object_path("recovery", "object").expect("object path");
+        let original = std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("original metadata");
+        let opts = DeleteOptions {
+            recoverable_delete: true,
+            ..Default::default()
+        };
+
+        // A build that fails halfway leaves no `<tx>` and an untouched key behind.
+        let failed = Uuid::new_v4();
+        let failed_dir = root.join(failed.to_string());
+        let fault = preparation_io_fault::install(&failed_dir, || Err(std::io::Error::from(ErrorKind::PermissionDenied)));
+        let result = disk
+            .try_fused_recoverable_delete_version("recovery", "object", &info, &opts, failed, None)
+            .await;
+        drop(fault);
+        assert!(result.is_err(), "the injected failure must fail the delete: {result:?}");
+        assert!(!failed_dir.exists(), "a failed in-place build must remove its <tx>");
+        assert_eq!(std::fs::read(root.join(STORAGE_FORMAT_FILE)).expect("unchanged metadata"), original);
+
+        // The log keeps serving, and the next delete builds `<tx>` without staging it.
+        let transaction = Uuid::new_v4();
+        let fused = disk
+            .try_fused_recoverable_delete_version("recovery", "object", &info, &opts, transaction, None)
+            .await
+            .expect("logged fused delete after a failed one");
+        assert_eq!(fused, Some(()));
+        let tx_dir = root.join(transaction.to_string());
+        assert!(tx_dir.join(PREPARED).is_file());
+        assert_eq!(
+            std::fs::read(tx_dir.join(STORAGE_FORMAT_FILE_BACKUP)).expect("backup of the original metadata"),
+            original
+        );
+        assert!(!root.join(STORAGE_FORMAT_FILE).exists());
+        let staged = std::fs::read_dir(disk.io_root().join(RUSTFS_META_TMP_BUCKET))
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+                    .filter(|name| name.starts_with("delete-prep-"))
+                    .count()
+            })
+            .unwrap_or(0);
+        assert_eq!(staged, 0, "a logged delete never stages its transaction");
     }
 
     async fn assert_unversioned_delete_reserve_recovery(fault: Option<&str>) {
