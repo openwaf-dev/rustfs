@@ -20,7 +20,10 @@ mod read_path_tests;
 use self::commit::lock_rename_commit_directories;
 
 mod commit;
+mod delete_log;
 pub(super) mod delete_recovery;
+#[cfg(test)]
+pub(crate) use delete_log::force_enable_for_test as force_delete_log_for_test;
 pub(crate) use delete_recovery::DiscoverySession;
 mod delete_reserve;
 #[cfg(all(unix, test))]
@@ -8656,6 +8659,9 @@ pub struct LocalDisk {
     publication_root: os::PublicationRoot,
     publication_history: Option<os::NativePublicationRegistration>,
     delete_reserve: Arc<delete_reserve::DeleteReserve>,
+    /// Group-committed delete log (`RUSTFS_DELETE_LOG_ENABLE`); `None` keeps
+    /// the per-object barriers.
+    delete_log: Option<Arc<delete_log::DeleteLog>>,
     multipart_proof_authority: parking_lot::RwLock<Option<crate::disk::multipart_source::ProofVerificationContext>>,
     missing_abort_fences: Arc<multipart_source_state::MissingAbortFenceSet>,
     pub(crate) usage_watch_binding: Arc<super::usage_watch::DiskUsageWatchBinding>,
@@ -9383,6 +9389,19 @@ impl LocalDisk {
         .await
         .map_err(DiskError::from)?;
 
+        // Replays whatever an earlier process left in the delete log before
+        // any recovery or request can look at the namespace.
+        let (log_root, log_enabled) = (io_root.clone(), delete_log::enabled());
+        let lease = os::acquire_namespace_mutation_lease_with_owner(&io_root, None).await;
+        let delete_log = os::run_blocking_namespace_operation_with_sync(lease, true, move || {
+            delete_log::DeleteLog::open(&log_root, log_enabled)
+        })
+        .await
+        .inspect_err(|err| {
+            log_startup_disk_io_error("delete_log_replay", &root, err);
+        })
+        .map_err(map_startup_root_io_error)?;
+
         let startup_cleanup_ready = Arc::new(AtomicU32::new(u32::from(!cleanup)));
         let startup_cleanup_notify = Arc::new(Notify::new());
 
@@ -9527,6 +9546,7 @@ impl LocalDisk {
         super::dir_listing_cache::register_disk_root(&[root.as_path(), io_root.as_path()]);
         let mut disk = Self {
             delete_reserve,
+            delete_log,
             multipart_index,
             root: root.clone(),
             publication_root,
@@ -12826,6 +12846,27 @@ impl LocalDisk {
                 namespace_owner.clone(),
             )
             .await;
+        }
+
+        // With the delete log on, DeleteObjects keys take the fused fast path
+        // of DeleteObject (one version, no generation guard), so they log too.
+        if self.delete_log.is_some()
+            && expected_current.is_none()
+            && let [fi] = fis
+            && let Some(rollback_dir) = opts.old_data_dir
+            && let Some(()) = self
+                .try_fused_recoverable_delete_version_with_paths(
+                    volume,
+                    path,
+                    fi,
+                    opts,
+                    rollback_dir,
+                    namespace_owner.clone(),
+                    None,
+                )
+                .await?
+        {
+            return Ok(());
         }
 
         let (data, _) = match self

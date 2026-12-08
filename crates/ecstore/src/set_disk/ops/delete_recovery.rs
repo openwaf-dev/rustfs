@@ -7303,6 +7303,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_log_erasure_deletes_answer_and_clean_up_through_the_log() {
+        crate::disk::local::force_delete_log_for_test(true);
+        let bucket = "delete-log-erasure";
+        let (dirs, store, disks) = fixture(bucket).await;
+        crate::disk::local::force_delete_log_for_test(false);
+        test_hooks::clean_up_after_response(bucket);
+        let keys = ["single", "batch-0", "batch-1", "batch-2"];
+        for key in keys {
+            put_key(&store, bucket, key).await;
+        }
+        store
+            .delete_object(bucket, "single", ObjectOptions::default())
+            .await
+            .expect("single delete");
+        let objects = keys[1..]
+            .iter()
+            .map(|key| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: (*key).to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(bucket, objects, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+        for key in keys {
+            assert_deleted_everywhere(&disks, bucket, key).await;
+        }
+        test_hooks::wait_after_response_cleanups(bucket).await;
+        for key in keys {
+            assert_eq!(delete_transactions(&disks, bucket, key).await, 0, "{key} cleanup must finish");
+            assert_deleted_everywhere(&disks, bucket, key).await;
+        }
+        for dir in &dirs {
+            let log = dir.path().join(crate::disk::RUSTFS_META_BUCKET).join("delete-log");
+            assert!(log.read_dir().expect("every disk has its delete log").next().is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_log_erasure_recovery_hands_over_answered_deletes() {
+        crate::disk::local::force_delete_log_for_test(true);
+        let bucket = "delete-log-erasure-recovery";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        crate::disk::local::force_delete_log_for_test(false);
+        test_hooks::clean_up_after_response(bucket);
+        test_hooks::hold_after_response_cleanups(bucket);
+        let keys = ["single", "batch-0", "batch-1"];
+        for key in keys {
+            put_key(&store, bucket, key).await;
+        }
+        store
+            .delete_object(bucket, "single", ObjectOptions::default())
+            .await
+            .expect("single delete");
+        let objects = keys[1..]
+            .iter()
+            .map(|key| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: (*key).to_owned(),
+                ..Default::default()
+            })
+            .collect();
+        let (_, errors) = store.delete_objects(bucket, objects, ObjectOptions::default()).await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+        // The cleanups never run: the committed deletes still depend on the
+        // log, and recovery must hand them over before it settles them.
+        test_hooks::abort_after_response_cleanups(bucket).await;
+        let set = &store.pools[0].disk_set[0];
+        set.recover_delete_bucket(bucket, DeleteRecoveryContext::new(None, &|| true))
+            .await
+            .expect("recovery");
+        for key in keys {
+            assert_eq!(delete_transactions(&disks, bucket, key).await, 0, "recovery must finish {key}");
+            assert_deleted_everywhere(&disks, bucket, key).await;
+        }
+    }
+
+    #[tokio::test]
     async fn delete_answered_before_its_cleanup_is_completed_by_recovery() {
         let bucket = "cleanup-after-response-crash";
         let (dirs, store, disks) = fixture(bucket).await;

@@ -3637,10 +3637,94 @@ pub(crate) async fn acquire_metadata_mutation_lease_with_lock(
     lock: &MetadataMutationLockHandle,
     owner: Option<Arc<dyn Send + Sync>>,
 ) -> Arc<MetadataMutationLease> {
+    acquire_metadata_mutation_lease_allowing(lock, owner, None).await
+}
+
+/// Like `acquire_metadata_mutation_lease_with_lock`, but the logged delete
+/// `allowed` (the caller's own) keeps depending on the delete log. Any other
+/// logged delete of the object is handed over before the lease is returned.
+pub(crate) async fn acquire_metadata_mutation_lease_allowing(
+    lock: &MetadataMutationLockHandle,
+    owner: Option<Arc<dyn Send + Sync>>,
+    allowed: Option<uuid::Uuid>,
+) -> Arc<MetadataMutationLease> {
+    let guard = lock.0.clone().lock_owned().await;
+    if LOGGED_DELETE_COUNT.load(std::sync::atomic::Ordering::Acquire) != 0 {
+        for pending in take_logged_deletes(lock, allowed) {
+            let transaction = pending.transaction();
+            let handed_over = tokio::task::spawn_blocking(move || pending.handover()).await;
+            if !matches!(handed_over, Ok(Ok(()))) {
+                // The object's state may depend on a log that can no longer be
+                // trusted. Like PostgreSQL after a failed fsync, stop: replay
+                // on restart restores a state the protocol allows.
+                tracing::error!(%transaction, result = ?handed_over, "delete log handover failed; aborting");
+                std::process::abort();
+            }
+        }
+    }
     Arc::new(MetadataMutationLease {
-        _guard: lock.0.clone().lock_owned().await,
+        _guard: guard,
         _owner: owner,
     })
+}
+
+/// A delete whose durability still depends on its disk's delete log.
+pub(crate) trait LoggedDeleteHandover: Send + Sync {
+    fn transaction(&self) -> uuid::Uuid;
+    /// Make its state durable without the log (blocking).
+    fn handover(&self) -> io::Result<()>;
+}
+
+struct LoggedDeleteEntry {
+    // Keeps the lock (and so its address) alive while tagged.
+    _lock: MetadataMutationLockHandle,
+    pending: Vec<Arc<dyn LoggedDeleteHandover>>,
+}
+
+static LOGGED_DELETES: LazyLock<Mutex<HashMap<usize, LoggedDeleteEntry>>> = LazyLock::new(Mutex::default);
+static LOGGED_DELETE_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+pub(crate) fn register_logged_delete(lock: &MetadataMutationLockHandle, pending: Arc<dyn LoggedDeleteHandover>) {
+    let mut map = LOGGED_DELETES.lock();
+    map.entry(Arc::as_ptr(&lock.0) as usize)
+        .or_insert_with(|| LoggedDeleteEntry {
+            _lock: lock.clone(),
+            pending: Vec::new(),
+        })
+        .pending
+        .push(pending);
+    LOGGED_DELETE_COUNT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+pub(crate) fn unregister_logged_delete(lock: &MetadataMutationLockHandle, transaction: uuid::Uuid) {
+    let mut map = LOGGED_DELETES.lock();
+    let key = Arc::as_ptr(&lock.0) as usize;
+    let Some(entry) = map.get_mut(&key) else {
+        return;
+    };
+    let before = entry.pending.len();
+    entry.pending.retain(|pending| pending.transaction() != transaction);
+    LOGGED_DELETE_COUNT.fetch_sub(before - entry.pending.len(), std::sync::atomic::Ordering::AcqRel);
+    if entry.pending.is_empty() {
+        map.remove(&key);
+    }
+}
+
+fn take_logged_deletes(lock: &MetadataMutationLockHandle, allowed: Option<uuid::Uuid>) -> Vec<Arc<dyn LoggedDeleteHandover>> {
+    let mut map = LOGGED_DELETES.lock();
+    let key = Arc::as_ptr(&lock.0) as usize;
+    let Some(entry) = map.get_mut(&key) else {
+        return Vec::new();
+    };
+    let (keep, take): (Vec<_>, Vec<_>) = std::mem::take(&mut entry.pending)
+        .into_iter()
+        .partition(|pending| Some(pending.transaction()) == allowed);
+    entry.pending = keep;
+    LOGGED_DELETE_COUNT.fetch_sub(take.len(), std::sync::atomic::Ordering::AcqRel);
+    if entry.pending.is_empty() {
+        map.remove(&key);
+    }
+    take
 }
 
 /// Keeps a namespace transaction serialized even when its async waiter is

@@ -242,6 +242,41 @@ Mixed-version stages verify that modern DELETE fails safely while older
 participants are online. They do not promise continuous DELETE availability or
 arbitrary downgrade while new recovery records exist.
 
+## Delete log (group commit)
+
+With `RUSTFS_DELETE_LOG_ENABLE=true` (Linux, `strict` or `file-sync`
+durability), each drive keeps an append-only log in
+`.rustfs.sys/delete-log/`. The fused fast path still writes the same
+transaction directory, marker, metadata unlink, receipt and cleanup, but
+without per-object `fsync`. Instead:
+
+- an `INTENT` record (prepared journal, exact original `xl.meta`, target and
+  data dir) is durable before the first change to the key;
+- a `COMMIT` record is durable before the drive reports its receipt, so
+  before any client sees success;
+- a leader closes each batch under the append lock and runs one `fdatasync`
+  of a zero-filled segment (no journal commit), so concurrent deletes share
+  it. A sync only acknowledges records that were in its batch. A failed write
+  or sync fails the log for good; nothing is retried.
+
+On startup, before recovery or requests, replay turns every live transaction
+back into a state the barrier protocol could have produced, with every write
+synced: `INTENT` alone becomes a prepared journal (the set then decides),
+`COMMIT` a committed journal with the original metadata gone, and a finished
+cleanup (`DONE`) is repeated, touching only that instance (exact metadata
+bytes, its own UUID directories). Any other metadata mutation of a key whose
+delete still depends on the log first makes that delete durable the legacy
+way and logs `HANDOVER`; if that is impossible, the process aborts and replay
+restores a valid state. Segments are dropped (and reused) only after
+`syncfs` made their deletes' cleanup durable.
+
+Knobs: `RUSTFS_DELETE_LOG_SEGMENT_MIB` (64), `RUSTFS_DELETE_LOG_GROUP_WAIT_MICROS`
+(0: no extra wait beyond natural batching). Replay always runs, so turning the
+log off is safe. Before downgrading to a binary without the log, start once
+with `RUSTFS_DELETE_LOG_ENABLE=false`: replay empties the log. The segment
+header carries a format version; an unknown version stops the drive from
+opening instead of being ignored.
+
 ## Batch preparation and settlement deadlines
 
 `RUSTFS_DELETE_RECOVERY_TIMEOUT_SECS` controls the remote recoverable batch preparation and settlement RPC deadlines, including full shard verification during rollback. Batch preparation returns the per-object results together after the drive finishes staging the groups in the request. Key and bucket lifecycle ownership stay attached to late local filesystem operations after cancellation or timeout.
