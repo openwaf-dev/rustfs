@@ -85,6 +85,17 @@ bounded reconciliation scan covers records written through remote participants.
 Discovery advances by pages and retries failed sources separately, rather than
 rescanning every healthy bucket on each maintenance tick.
 
+When every drive has published the durable commit receipt of a fast-path
+delete, single or batched, the request is answered before the superseded data
+directory and the transaction record are removed. A background task finishes
+that cleanup while it keeps the request's namespace owner, including the object
+and transaction locks, so a later write or delete of the key waits for it. The
+task clears the exact-key hint only when every drive finished; otherwise the
+hint, or discovery after a crash, completes the cleanup from the durable
+receipt. At most `RUSTFS_DELETE_CLEANUP_AFTER_RESPONSE_MAX` (default 4096)
+such tasks run at once; further deletes clean up inline, and `0` keeps every
+cleanup inline.
+
 Settlement uses a rolling window of at most four distinct keys, admitting at
 most sixteen attempts per maintenance tick. A slow shard verification or
 exact-key lock does not hold up other keys or later admission windows. A newer

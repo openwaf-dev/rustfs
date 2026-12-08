@@ -41,6 +41,50 @@ const MAX_DISCOVERED_TRANSACTIONS: usize = 1_000_000;
 const PUBLISHED_CLEANUP_ATTEMPTS: usize = 3;
 const EVENT_DELETE_RECOVERY_CLEANUP_DEFERRED: &str = "delete_recovery_cleanup_deferred";
 
+/// Cleanups (Stage 3) that may still run after their delete was answered.
+/// Zero keeps every cleanup inline.
+const ENV_DELETE_CLEANUP_AFTER_RESPONSE_MAX: &str = "RUSTFS_DELETE_CLEANUP_AFTER_RESPONSE_MAX";
+const DEFAULT_DELETE_CLEANUP_AFTER_RESPONSE_MAX: usize = 4096;
+
+/// Stage 3 of a fast-path delete only removes what the durable receipt already
+/// decided: the response does not depend on it, and a crash before it finishes
+/// leaves `<tx>` with its receipt for recovery, exactly as when inline cleanup
+/// exceeds its work budget. Running it after the response takes two directory
+/// barriers and one drive round trip off every delete. Each cleanup keeps the
+/// request's namespace owner (object and transaction locks) until it ends, so
+/// no later write or delete of the key can interleave with it. Bounded: when
+/// the limit is reached the cleanup runs inline, as before.
+static DELETE_CLEANUP_AFTER_RESPONSE: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> = std::sync::LazyLock::new(|| {
+    let max = if cfg!(test) {
+        // Tests opt in per bucket (`test_hooks::clean_up_after_response`).
+        1 << 16
+    } else {
+        rustfs_utils::get_env_usize(ENV_DELETE_CLEANUP_AFTER_RESPONSE_MAX, DEFAULT_DELETE_CLEANUP_AFTER_RESPONSE_MAX)
+    };
+    Arc::new(tokio::sync::Semaphore::new(max.min(tokio::sync::Semaphore::MAX_PERMITS)))
+});
+
+fn delete_cleanup_after_response_permit(bucket: &str) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    #[cfg(test)]
+    if !test_hooks::cleans_up_after_response(bucket) {
+        return None;
+    }
+    #[cfg(not(test))]
+    let _ = bucket;
+    Arc::clone(&DELETE_CLEANUP_AFTER_RESPONSE).try_acquire_owned().ok()
+}
+
+/// Lets an after-response cleanup run on its own; tests keep its handle.
+fn detach_after_response_cleanup(bucket: &str, task: tokio::task::JoinHandle<()>) {
+    #[cfg(test)]
+    test_hooks::track_after_response_cleanup(bucket, task);
+    #[cfg(not(test))]
+    {
+        let _ = bucket;
+        drop(task);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_hooks {
     use futures::future::BoxFuture;
@@ -50,6 +94,70 @@ pub(crate) mod test_hooks {
     type TransactionLockHook = Arc<dyn Fn(&rustfs_lock::NamespaceLockGuard) + Send + Sync>;
 
     static BEFORE_GC_FINALIZE: Mutex<Vec<(String, String, Hook)>> = Mutex::new(Vec::new());
+    static CLEAN_UP_AFTER_RESPONSE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static AFTER_RESPONSE_CLEANUPS: Mutex<Vec<(String, tokio::task::JoinHandle<()>)>> = Mutex::new(Vec::new());
+
+    /// Lets fast-path deletes in `bucket` finish their cleanup after responding.
+    pub(crate) fn clean_up_after_response(bucket: &str) {
+        CLEAN_UP_AFTER_RESPONSE.lock().expect("cleanup hooks").push(bucket.to_owned());
+    }
+
+    pub(in crate::set_disk) fn cleans_up_after_response(bucket: &str) -> bool {
+        CLEAN_UP_AFTER_RESPONSE
+            .lock()
+            .expect("cleanup hooks")
+            .iter()
+            .any(|b| b == bucket)
+    }
+
+    static HOLD_AFTER_RESPONSE: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Keeps after-response cleanups of `bucket` from starting until released
+    /// or aborted, as a slow or crashed process would.
+    pub(crate) fn hold_after_response_cleanups(bucket: &str) {
+        HOLD_AFTER_RESPONSE.lock().expect("cleanup hooks").push(bucket.to_owned());
+    }
+
+    pub(crate) fn release_after_response_cleanups(bucket: &str) {
+        HOLD_AFTER_RESPONSE.lock().expect("cleanup hooks").retain(|b| b != bucket);
+    }
+
+    pub(in crate::set_disk) async fn before_after_response_cleanup(bucket: &str) {
+        while HOLD_AFTER_RESPONSE.lock().expect("cleanup hooks").iter().any(|b| b == bucket) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    pub(in crate::set_disk) fn track_after_response_cleanup(bucket: &str, handle: tokio::task::JoinHandle<()>) {
+        AFTER_RESPONSE_CLEANUPS
+            .lock()
+            .expect("cleanup handles")
+            .push((bucket.to_owned(), handle));
+    }
+
+    /// Takes the handles of `bucket`'s cleanups, leaving other tests' alone.
+    fn take_after_response_cleanups(bucket: &str) -> Vec<tokio::task::JoinHandle<()>> {
+        let mut tracked = AFTER_RESPONSE_CLEANUPS.lock().expect("cleanup handles");
+        let (mine, others): (Vec<_>, Vec<_>) = std::mem::take(&mut *tracked).into_iter().partition(|(b, _)| b == bucket);
+        *tracked = others;
+        mine.into_iter().map(|(_, handle)| handle).collect()
+    }
+
+    /// Cancels every after-response cleanup of `bucket` still pending, as a crash would.
+    pub(crate) async fn abort_after_response_cleanups(bucket: &str) {
+        for handle in take_after_response_cleanups(bucket) {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+
+    /// Waits for every cleanup of `bucket` started after a response so far.
+    pub(crate) async fn wait_after_response_cleanups(bucket: &str) {
+        for handle in take_after_response_cleanups(bucket) {
+            handle.await.expect("after-response cleanup task");
+        }
+    }
+
     static CLEANUP_ATTEMPTS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
     static AFTER_TRANSACTION_LOCK: Mutex<Vec<(String, String, TransactionLockHook)>> = Mutex::new(Vec::new());
 
@@ -1084,6 +1192,76 @@ impl SetDisks {
             }
             let all_fast_published = fast_published.len() == self.set_drive_count
                 && fast_published.iter().all(|res| matches!(res, Ok(Some((_, true, true, _)))));
+            if all_fast_published
+                && can_commit()
+                && let Some(permit) = delete_cleanup_after_response_permit(bucket)
+            {
+                #[cfg(test)]
+                test_hooks::record_cleanup_attempt(bucket, object);
+                let work: Vec<_> = disks
+                    .iter()
+                    .zip(fast_published)
+                    .filter_map(|(disk, published)| match published {
+                        Ok(Some((journal, _, _, state))) => Some((disk.clone()?, journal, state)),
+                        _ => None,
+                    })
+                    .collect();
+                let ctx = Arc::clone(&self.ctx);
+                let drives = self.set_drive_count;
+                let (owned_bucket, owned_object) = (bucket.to_owned(), object.to_owned());
+                let namespace_owner = context.namespace_owner.clone();
+                let work_budget = context.work_budget.clone();
+                let ticket = context.recovery_ticket.clone();
+                let transaction_guard = Arc::clone(&transaction_guard);
+                let task = tokio::spawn(async move {
+                    let _permit = permit;
+                    let (bucket, object) = (owned_bucket.as_str(), owned_object.as_str());
+                    #[cfg(test)]
+                    test_hooks::before_after_response_cleanup(bucket).await;
+                    let finalized = join_all(work.into_iter().map(|(disk, journal, state)| {
+                        let (namespace_owner, work_budget) = (namespace_owner.clone(), work_budget.clone());
+                        let transaction_guard = &transaction_guard;
+                        async move {
+                            if transaction_guard.is_lock_lost() {
+                                return Ok(false);
+                            }
+                            disk.try_finish_and_finalize_prepared_delete_local(
+                                bucket,
+                                object,
+                                transaction,
+                                &journal,
+                                namespace_owner,
+                                work_budget,
+                                state,
+                            )
+                            .await
+                        }
+                    }))
+                    .await;
+                    // Unfinished work keeps the hint, and recovery completes it.
+                    if finalized.len() == drives && finalized.iter().all(|res| matches!(res, Ok(true))) {
+                        if let Some(ticket) = ticket.as_ref() {
+                            ctx.delete_recovery_hints().ack(ticket);
+                        }
+                    } else if let Some(Err(error)) = finalized.iter().find(|res| res.is_err()) {
+                        tracing::warn!(
+                            event = EVENT_DELETE_RECOVERY_CLEANUP_DEFERRED,
+                            component = crate::set_disk::LOG_COMPONENT_ECSTORE,
+                            subsystem = crate::set_disk::LOG_SUBSYSTEM_SET_DISK,
+                            state = "deferred",
+                            bucket,
+                            object,
+                            %transaction,
+                            error = %error,
+                            "Delete answered but its cleanup after the response was deferred"
+                        );
+                    }
+                    // The owner (with the locks) is released only now.
+                    drop(namespace_owner);
+                });
+                detach_after_response_cleanup(bucket, task);
+                return Ok(());
+            }
             if all_fast_published && can_commit() {
                 #[cfg(test)]
                 test_hooks::record_cleanup_attempt(bucket, object);
@@ -1411,65 +1589,140 @@ impl SetDisks {
                     drive_round2_inputs.push((finish_items, states));
                 }
                 let round2_len = round2_candidates.len();
-                let finalized = join_all(drive_round2_inputs.into_iter().enumerate().map(
-                    |(drive_idx, (finish_items, states)): (
-                        usize,
-                        (
-                            Vec<crate::disk::FinishPreparedDeleteBatchItem>,
-                            Vec<Option<crate::disk::LocalPublishedDeleteState>>,
-                        ),
-                    )| {
-                        let disk = &disks[drive_idx];
-                        let batch_owner = batch_owner.clone();
-                        let work_budget = work_budget.clone();
-                        async move {
-                            if finish_items.len() != round2_len || !can_commit() {
-                                drop(states);
-                                return Ok(crate::disk::PreparedDeleteBatchFinalizeOutcome {
-                                    results: vec![false; round2_len],
-                                    work_limit_exceeded: false,
-                                });
+                if let Some(permit) = delete_cleanup_after_response_permit(bucket) {
+                    let disks = disks.to_vec();
+                    let owned_bucket = bucket.to_owned();
+                    let tickets: Vec<_> = round2_candidates
+                        .iter()
+                        .map(|&(_, idx)| groups[idx].recovery_ticket.clone())
+                        .collect();
+                    let guards: Vec<_> = round2_candidates
+                        .iter()
+                        .filter_map(|&(_, idx)| groups[idx].transaction_guard.clone())
+                        .collect();
+                    let ctx = Arc::clone(&self.ctx);
+                    let set_drive_count = self.set_drive_count;
+                    let batch_owner = batch_owner.clone();
+                    let work_budget = work_budget.clone();
+                    let task = tokio::spawn(async move {
+                        let _permit = permit;
+                        let bucket = owned_bucket.as_str();
+                        #[cfg(test)]
+                        test_hooks::before_after_response_cleanup(bucket).await;
+                        let finalized = join_all(drive_round2_inputs.into_iter().zip(disks).map(
+                            |((finish_items, states), disk)| {
+                                let guards = &guards;
+                                let (batch_owner, work_budget) = (batch_owner.clone(), work_budget.clone());
+                                async move {
+                                    let disk = disk.filter(|_| finish_items.len() == round2_len);
+                                    let Some(disk) = disk.filter(|_| guards.iter().all(|guard| !guard.is_lock_lost())) else {
+                                        drop(states);
+                                        return None;
+                                    };
+                                    disk.try_finish_and_finalize_prepared_delete_batch(
+                                        bucket,
+                                        &finish_items,
+                                        batch_owner,
+                                        work_budget,
+                                        states,
+                                    )
+                                    .await
+                                    .inspect_err(|error| {
+                                        tracing::warn!(
+                                            event = EVENT_DELETE_RECOVERY_CLEANUP_DEFERRED,
+                                            component = crate::set_disk::LOG_COMPONENT_ECSTORE,
+                                            subsystem = crate::set_disk::LOG_SUBSYSTEM_SET_DISK,
+                                            state = "deferred",
+                                            bucket,
+                                            %transaction,
+                                            error = %error,
+                                            "Batch delete answered but its cleanup after the response was deferred"
+                                        );
+                                    })
+                                    .ok()
+                                }
+                            },
+                        ))
+                        .await;
+                        // Unfinished keys keep their hint, and recovery completes them.
+                        for (r2_pos, ticket) in tickets.iter().enumerate() {
+                            let all_finalized = finalized.len() == set_drive_count
+                                && finalized
+                                    .iter()
+                                    .all(|outcome| outcome.as_ref().is_some_and(|o| o.results.get(r2_pos) == Some(&true)));
+                            if all_finalized && let Some(ticket) = ticket {
+                                ctx.delete_recovery_hints().ack(ticket);
                             }
-                            let Some(disk) = disk.as_ref() else {
-                                drop(states);
-                                return Ok(crate::disk::PreparedDeleteBatchFinalizeOutcome {
-                                    results: vec![false; round2_len],
-                                    work_limit_exceeded: false,
-                                });
-                            };
-                            disk.try_finish_and_finalize_prepared_delete_batch(
-                                bucket,
-                                &finish_items,
-                                batch_owner,
-                                work_budget,
-                                states,
-                            )
-                            .await
                         }
-                    },
-                ))
-                .await;
-
-                for (r2_pos, &(_, idx)) in round2_candidates.iter().enumerate() {
-                    let all_finalized = finalized.len() == self.set_drive_count
-                        && finalized
-                            .iter()
-                            .all(|drive_res| matches!(drive_res, Ok(outcome) if outcome.results.get(r2_pos) == Some(&true)));
-                    if all_finalized {
-                        if let Some(ticket) = groups[idx].recovery_ticket.as_ref() {
-                            self.ctx.delete_recovery_hints().ack(ticket);
-                        }
-                        outcomes[idx] = BatchDeleteFastCommitState::Done;
-                        continue;
-                    }
-                    let drive_hit_work_limit = finalized.iter().any(|drive_res| match drive_res {
-                        Err(DiskError::DeleteRecoveryWorkLimit) => true,
-                        Ok(outcome) => outcome.work_limit_exceeded && !outcome.results.get(r2_pos).copied().unwrap_or(false),
-                        Err(_) => false,
+                        // The owner (with the locks) is released only now.
+                        drop(batch_owner);
                     });
-                    if drive_hit_work_limit {
-                        // Receipt is already published on every drive; defer cleanup to background recovery.
+                    detach_after_response_cleanup(bucket, task);
+                    // Every key has its receipt on every drive: answered as done.
+                    for &(_, idx) in &round2_candidates {
                         outcomes[idx] = BatchDeleteFastCommitState::Done;
+                    }
+                } else {
+                    let finalized = join_all(drive_round2_inputs.into_iter().enumerate().map(
+                        |(drive_idx, (finish_items, states)): (
+                            usize,
+                            (
+                                Vec<crate::disk::FinishPreparedDeleteBatchItem>,
+                                Vec<Option<crate::disk::LocalPublishedDeleteState>>,
+                            ),
+                        )| {
+                            let disk = &disks[drive_idx];
+                            let batch_owner = batch_owner.clone();
+                            let work_budget = work_budget.clone();
+                            async move {
+                                if finish_items.len() != round2_len || !can_commit() {
+                                    drop(states);
+                                    return Ok(crate::disk::PreparedDeleteBatchFinalizeOutcome {
+                                        results: vec![false; round2_len],
+                                        work_limit_exceeded: false,
+                                    });
+                                }
+                                let Some(disk) = disk.as_ref() else {
+                                    drop(states);
+                                    return Ok(crate::disk::PreparedDeleteBatchFinalizeOutcome {
+                                        results: vec![false; round2_len],
+                                        work_limit_exceeded: false,
+                                    });
+                                };
+                                disk.try_finish_and_finalize_prepared_delete_batch(
+                                    bucket,
+                                    &finish_items,
+                                    batch_owner,
+                                    work_budget,
+                                    states,
+                                )
+                                .await
+                            }
+                        },
+                    ))
+                    .await;
+
+                    for (r2_pos, &(_, idx)) in round2_candidates.iter().enumerate() {
+                        let all_finalized = finalized.len() == self.set_drive_count
+                            && finalized
+                                .iter()
+                                .all(|drive_res| matches!(drive_res, Ok(outcome) if outcome.results.get(r2_pos) == Some(&true)));
+                        if all_finalized {
+                            if let Some(ticket) = groups[idx].recovery_ticket.as_ref() {
+                                self.ctx.delete_recovery_hints().ack(ticket);
+                            }
+                            outcomes[idx] = BatchDeleteFastCommitState::Done;
+                            continue;
+                        }
+                        let drive_hit_work_limit = finalized.iter().any(|drive_res| match drive_res {
+                            Err(DiskError::DeleteRecoveryWorkLimit) => true,
+                            Ok(outcome) => outcome.work_limit_exceeded && !outcome.results.get(r2_pos).copied().unwrap_or(false),
+                            Err(_) => false,
+                        });
+                        if drive_hit_work_limit {
+                            // Receipt is already published on every drive; defer cleanup to background recovery.
+                            outcomes[idx] = BatchDeleteFastCommitState::Done;
+                        }
                     }
                 }
             }
@@ -6896,6 +7149,196 @@ mod tests {
                     keys[idx]
                 );
             }
+        }
+    }
+
+    async fn put_key_with(store: &Arc<ECStore>, bucket: &str, key: &str, body: Vec<u8>) {
+        store
+            .put_object(
+                bucket,
+                key,
+                &mut PutObjReader::from_vec(body),
+                &ObjectOptions {
+                    write_completion: crate::object_api::WriteCompletion::TailDrained,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed object");
+    }
+
+    async fn put_key(store: &Arc<ECStore>, bucket: &str, key: &str) {
+        // Large enough for a data dir (256 KiB still goes inline on four
+        // drives), so cleanup has real files and markers to remove.
+        put_key_with(store, bucket, key, vec![7; 4 * 1024 * 1024]).await;
+    }
+
+    async fn assert_deleted_everywhere(disks: &[DiskStore], bucket: &str, key: &str) {
+        for disk in disks {
+            assert!(
+                disk.read_version("", bucket, key, "", &ReadOptions::default()).await.is_err(),
+                "{key} must have no metadata once its delete is answered"
+            );
+        }
+    }
+
+    async fn delete_transactions(disks: &[DiskStore], bucket: &str, key: &str) -> usize {
+        let mut count = 0;
+        for disk in disks {
+            count += disk
+                .discover_delete_transactions(bucket, Some(key), None, 128)
+                .await
+                .expect("discover")
+                .transactions
+                .len();
+        }
+        count
+    }
+
+    fn objects_to_delete(keys: &[String]) -> Vec<crate::storage_api_contracts::object::ObjectToDelete> {
+        keys.iter()
+            .map(|key| crate::storage_api_contracts::object::ObjectToDelete {
+                object_name: key.clone(),
+                ..Default::default()
+            })
+            .collect()
+    }
+
+    /// The keys of a full DeleteObjects request (1,000, the S3 maximum): one in
+    /// a hundred with a data dir, the rest inline.
+    async fn seed_full_batch(store: &Arc<ECStore>, bucket: &str) -> Vec<String> {
+        let keys: Vec<String> = (0..1000).map(|i| format!("batch-{i:04}")).collect();
+        for (i, key) in keys.iter().enumerate() {
+            if i % 100 == 0 {
+                put_key(store, bucket, key).await;
+            } else {
+                put_key_with(store, bucket, key, vec![9; 1024]).await;
+            }
+        }
+        keys
+    }
+
+    #[tokio::test]
+    async fn delete_cleanup_after_response_finishes_single_and_batch_deletes() {
+        let bucket = "cleanup-after-response";
+        let (dirs, store, disks) = fixture(bucket).await;
+        test_hooks::clean_up_after_response(bucket);
+        test_hooks::hold_after_response_cleanups(bucket);
+        put_key(&store, bucket, "single").await;
+        let batch = seed_full_batch(&store, bucket).await;
+
+        store
+            .delete_object(bucket, "single", ObjectOptions::default())
+            .await
+            .expect("single delete");
+        let (_, errors) = store
+            .delete_objects(bucket, objects_to_delete(&batch), ObjectOptions::default())
+            .await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+
+        // Both requests were answered with every key gone while every cleanup
+        // was still held, so the cleanups run after the response.
+        let keys: Vec<String> = std::iter::once("single".to_owned()).chain(batch).collect();
+        for key in &keys {
+            assert_deleted_everywhere(&disks, bucket, key).await;
+            assert!(
+                delete_transactions(&disks, bucket, key).await > 0,
+                "{key} must still have its cleanup pending after the response"
+            );
+        }
+
+        test_hooks::release_after_response_cleanups(bucket);
+        test_hooks::wait_after_response_cleanups(bucket).await;
+        for key in &keys {
+            assert_eq!(delete_transactions(&disks, bucket, key).await, 0, "{key} cleanup must finish");
+            assert_deleted_everywhere(&disks, bucket, key).await;
+            assert_nothing_left(&dirs, bucket, key);
+        }
+    }
+
+    /// No drive keeps the object directory, or it keeps it empty.
+    fn assert_nothing_left(dirs: &[tempfile::TempDir], bucket: &str, key: &str) {
+        for dir in dirs {
+            let object_dir = dir.path().join(bucket).join(key);
+            let left: Vec<_> = match std::fs::read_dir(&object_dir) {
+                Ok(entries) => entries.map(|entry| entry.expect("object dir entry").file_name()).collect(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(err) => panic!("read {}: {err}", object_dir.display()),
+            };
+            assert!(left.is_empty(), "{key} must leave nothing behind in {}: {left:?}", object_dir.display());
+        }
+    }
+
+    #[tokio::test]
+    async fn write_after_an_answered_delete_waits_for_its_cleanup() {
+        let bucket = "cleanup-after-response-rewrite";
+        let (_dirs, store, disks) = fixture(bucket).await;
+        test_hooks::clean_up_after_response(bucket);
+        test_hooks::hold_after_response_cleanups(bucket);
+        put_key(&store, bucket, "key").await;
+        store
+            .delete_object(bucket, "key", ObjectOptions::default())
+            .await
+            .expect("delete");
+
+        let writer = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { put_key_with(&store, bucket, "key", vec![5; 5 * 1024 * 1024]).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(!writer.is_finished(), "the pending cleanup still owns the key's locks");
+        assert!(delete_transactions(&disks, bucket, "key").await > 0);
+
+        test_hooks::release_after_response_cleanups(bucket);
+        writer.await.expect("the rewrite completes once the cleanup ends");
+        test_hooks::wait_after_response_cleanups(bucket).await;
+        assert_eq!(delete_transactions(&disks, bucket, "key").await, 0);
+        for disk in &disks {
+            let fi = disk
+                .read_version("", bucket, "key", "", &ReadOptions::default())
+                .await
+                .expect("the rewritten object survives the cleanup");
+            assert_eq!(fi.size, 5 * 1024 * 1024);
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_answered_before_its_cleanup_is_completed_by_recovery() {
+        let bucket = "cleanup-after-response-crash";
+        let (dirs, store, disks) = fixture(bucket).await;
+        test_hooks::clean_up_after_response(bucket);
+        test_hooks::hold_after_response_cleanups(bucket);
+        let keys: Vec<String> = ["single", "batch-0", "batch-1"].map(str::to_owned).into();
+        for key in &keys {
+            put_key(&store, bucket, key).await;
+        }
+        store
+            .delete_object(bucket, "single", ObjectOptions::default())
+            .await
+            .expect("single delete");
+        let (_, errors) = store
+            .delete_objects(bucket, objects_to_delete(&keys[1..]), ObjectOptions::default())
+            .await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+
+        // The process dies after answering and before any cleanup ran.
+        test_hooks::abort_after_response_cleanups(bucket).await;
+        for key in &keys {
+            assert_deleted_everywhere(&disks, bucket, key).await;
+            assert!(
+                delete_transactions(&disks, bucket, key).await > 0,
+                "{key} keeps its durable decision for recovery"
+            );
+        }
+
+        let set = &store.pools[0].disk_set[0];
+        set.recover_delete_bucket(bucket, DeleteRecoveryContext::new(None, &|| true))
+            .await
+            .expect("recovery");
+        for key in &keys {
+            assert_eq!(delete_transactions(&disks, bucket, key).await, 0, "recovery must finish {key}");
+            assert_deleted_everywhere(&disks, bucket, key).await;
+            assert_nothing_left(&dirs, bucket, key);
         }
     }
 
