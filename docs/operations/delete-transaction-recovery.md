@@ -54,6 +54,11 @@ only in the directory owned by the current transaction. The old reservation
 never authorizes deletion by itself. Foreign commit markers, malformed marker
 names, symlinks, unknown files, live versions, and UUID-prefix child objects
 remain protected. Snapshot release uses the same checked cleanup path.
+The fast path does not synchronize the rename of its own
+`reserve-delete-data.<T>` to `recovery-delete-data.<T>`, so after a crash a
+committed transaction can keep its reservation name. Recovery and cleanup
+accept either name only for the transaction that the durable receipt
+certifies.
 
 Ordinary heal applies the same boundary to orphan data directories. A UUID
 directory name alone is not evidence that a directory contains disposable

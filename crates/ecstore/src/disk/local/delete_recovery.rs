@@ -3982,12 +3982,18 @@ impl LocalDisk {
                             written_files.push(file);
                         }
                     }
-                    for file in written_files {
-                        file.sync_data()?;
-                    }
+                    // Barriers 1 and 2 guard the same step: the journal files
+                    // and the directory that holds them, all before the
+                    // directory is published.
+                    let mut barriers: Vec<os::StepBarrier<'_>> = written_files
+                        .iter()
+                        .map(|file| Box::new(move || file.sync_data()) as os::StepBarrier<'_>)
+                        .collect();
                     if sync {
-                        os::fsync_directory_handle_std(&staged_dir, rollback_dir_fd.as_deref())?;
+                        let (dir, opened) = (&staged_dir, rollback_dir_fd.as_deref());
+                        barriers.push(Box::new(move || os::fsync_directory_handle_std(dir, opened)));
                     }
+                    os::run_step_barriers(barriers)?;
                     #[cfg(test)]
                     preparation_io_fault::run(&destination)?;
                     Ok((staged, rollback_dir_fd))
@@ -4034,8 +4040,14 @@ impl LocalDisk {
                         preparation_io_fault::run(&old_path.join(&reserved_name))?;
                         let marker = create_and_write_child_file_in_dir(old_dir_file.as_ref(), &reserved_name, &old_path, &[])?;
                         if sync {
-                            marker.sync_all()?;
-                            os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?;
+                            // Barriers 4 and 5 guard the same step: the marker
+                            // and its entry, both before xl.meta goes.
+                            let (dir, opened) = (&old_path, old_dir_file.as_ref());
+                            let marker = &marker;
+                            os::run_step_barriers(vec![
+                                Box::new(move || marker.sync_all()),
+                                Box::new(move || os::fsync_directory_handle_std(dir, opened)),
+                            ])?;
                         }
                         Ok(())
                     });
@@ -4098,8 +4110,10 @@ impl LocalDisk {
                 let had_old_data_dir = reserved_data_path.is_some();
                 if let Some((old_path, reserved_name, old_dir_file)) = reserved_data_path {
                     let recovery_name = format!("{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                    // No barrier after this rename: every cleanup and recovery
+                    // path treats this transaction's reserve and recovery
+                    // markers alike, so a crash may leave either one.
                     match rename_in_same_dir_fd_in_dir(old_dir_file.as_ref(), &reserved_name, &recovery_name, &old_path) {
-                        Ok(()) if sync => os::fsync_directory_handle_std(&old_path, old_dir_file.as_ref())?,
                         Ok(()) => {}
                         Err(err) if err.kind() == ErrorKind::NotFound => {}
                         Err(err) => return Err(err),

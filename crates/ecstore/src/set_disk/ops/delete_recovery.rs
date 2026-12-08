@@ -7343,6 +7343,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn delete_recovery_finishes_a_committed_delete_whose_marker_rename_was_lost() {
+        use crate::disk::local::{RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX, RESERVED_DELETE_DATA_DIR_MARKER_PREFIX};
+
+        // Nothing syncs the rename of reserve-delete-data.<T> to
+        // recovery-delete-data.<T>, so a crash can leave the reserve marker
+        // next to a durable receipt. Recovery must finish that delete like any
+        // other committed one: nothing comes back, nothing is left.
+        let bucket = "lost-marker-rename";
+        let (dirs, store, disks) = fixture(bucket).await;
+        test_hooks::clean_up_after_response(bucket);
+        test_hooks::hold_after_response_cleanups(bucket);
+        let keys: Vec<String> = ["single", "batch-0", "batch-1"].map(str::to_owned).into();
+        for key in &keys {
+            put_key(&store, bucket, key).await;
+        }
+        store
+            .delete_object(bucket, "single", ObjectOptions::default())
+            .await
+            .expect("single delete");
+        let (_, errors) = store
+            .delete_objects(bucket, objects_to_delete(&keys[1..]), ObjectOptions::default())
+            .await;
+        assert!(errors.iter().all(Option::is_none), "batch delete: {errors:?}");
+        test_hooks::abort_after_response_cleanups(bucket).await;
+
+        let mut reverted = 0;
+        for dir in &dirs {
+            for key in &keys {
+                let object_dir = dir.path().join(bucket).join(key);
+                for data_dir in std::fs::read_dir(&object_dir).expect("object dir").flatten() {
+                    let Ok(entries) = std::fs::read_dir(data_dir.path()) else {
+                        continue;
+                    };
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().into_string().expect("utf-8 marker");
+                        if let Some(transaction) = name.strip_prefix(RECOVERY_DELETE_DATA_DIR_MARKER_PREFIX) {
+                            let reserved = format!("{RESERVED_DELETE_DATA_DIR_MARKER_PREFIX}{transaction}");
+                            std::fs::rename(entry.path(), data_dir.path().join(reserved)).expect("lose the rename");
+                            reverted += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(reverted, dirs.len() * keys.len(), "every drive holds one marker per deleted key");
+        for key in &keys {
+            assert_deleted_everywhere(&disks, bucket, key).await;
+        }
+
+        let set = &store.pools[0].disk_set[0];
+        set.recover_delete_bucket(bucket, DeleteRecoveryContext::new(None, &|| true))
+            .await
+            .expect("recovery");
+        for key in &keys {
+            assert_eq!(delete_transactions(&disks, bucket, key).await, 0, "recovery must finish {key}");
+            assert_deleted_everywhere(&disks, bucket, key).await;
+            assert_nothing_left(&dirs, bucket, key);
+        }
+    }
+
+    #[tokio::test]
     async fn publish_delete_commits_batch_defers_cleanup_when_budget_is_exhausted_without_failing() {
         let bucket = "batch-commit-budget-zero";
         let (_dirs, store, disks) = fixture(bucket).await;

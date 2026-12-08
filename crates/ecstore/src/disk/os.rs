@@ -721,6 +721,46 @@ pub(crate) fn fsync_directory_handle_std(dir: &Path, opened: Option<&std::fs::Fi
     Ok(())
 }
 
+/// One durability barrier (an `fsync` or `fdatasync`) of a protocol step.
+pub(crate) type StepBarrier<'a> = Box<dyn FnOnce() -> io::Result<()> + Send + 'a>;
+
+/// Runs the independent barriers of one protocol step at the same time, so
+/// the journal can commit them together, and returns once every one of them
+/// has finished. The caller still moves on only after all of its step's
+/// barriers, exactly as when they run one after another; only the waiting
+/// overlaps. Returns the first error in the given order.
+pub(crate) fn run_step_barriers(barriers: Vec<StepBarrier<'_>>) -> io::Result<()> {
+    if barriers.len() < 2 {
+        return barriers.into_iter().try_for_each(|barrier| barrier());
+    }
+    let slots: Vec<parking_lot::Mutex<Option<StepBarrier<'_>>>> = barriers
+        .into_iter()
+        .map(|barrier| parking_lot::Mutex::new(Some(barrier)))
+        .collect();
+    let run = |slot: &parking_lot::Mutex<Option<StepBarrier<'_>>>| slot.lock().take().map_or(Ok(()), |barrier| barrier());
+    std::thread::scope(|scope| {
+        let spawned: Vec<_> = slots[1..]
+            .iter()
+            .map(|slot| {
+                std::thread::Builder::new()
+                    .name("rustfs-barrier".to_string())
+                    .spawn_scoped(scope, move || run(slot))
+            })
+            .collect();
+        let mut results = vec![run(&slots[0])];
+        for (slot, handle) in slots[1..].iter().zip(spawned) {
+            results.push(match handle {
+                Ok(handle) => handle
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("barrier thread panicked"))),
+                // No thread to spare: the barrier still runs before the step goes on.
+                Err(_) => run(slot),
+            });
+        }
+        results.into_iter().collect()
+    })
+}
+
 /// Open an existing file to read it and flush it. Windows flushes only a
 /// handle with write access, so the file is opened read-write there; other
 /// platforms keep the read-only open that `sync_all` already accepts.
@@ -9988,6 +10028,29 @@ mod tests {
     use std::time::Duration;
     use tempfile::tempdir;
     use tracing_subscriber::fmt::MakeWriter;
+
+    #[test]
+    fn step_barriers_all_finish_before_returning_and_report_the_first_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        fn barrier(finished: &AtomicUsize, delay_ms: u64, outcome: io::Result<()>) -> StepBarrier<'_> {
+            Box::new(move || {
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                finished.fetch_add(1, Ordering::SeqCst);
+                outcome
+            })
+        }
+        let finished = AtomicUsize::new(0);
+        let result = run_step_barriers(vec![
+            barrier(&finished, 5, Ok(())),
+            barrier(&finished, 60, Err(io::Error::from(io::ErrorKind::PermissionDenied))),
+            barrier(&finished, 80, Err(io::Error::from(io::ErrorKind::StorageFull))),
+            barrier(&finished, 10, Ok(())),
+        ]);
+        assert_eq!(finished.load(Ordering::SeqCst), 4, "the step goes on only after every barrier");
+        assert_eq!(result.map_err(|err| err.kind()), Err(io::ErrorKind::PermissionDenied));
+        assert!(run_step_barriers(vec![barrier(&finished, 0, Ok(())), barrier(&finished, 0, Ok(()))]).is_ok());
+    }
 
     #[tokio::test]
     async fn rename_staging_leases_are_ordered_and_deduplicated() {
