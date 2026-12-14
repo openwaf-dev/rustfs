@@ -52,6 +52,16 @@ fn uses_short_object_write_lease(resource: &ObjectKey) -> bool {
         && resource.object.as_ref() != rustfs_common::table_catalog::TABLE_BUCKET_PUBLICATION_LOCK_PATH
 }
 
+/// Distributed write lease of `resource` on its single-key path; batches that
+/// carry several kinds of key give each key this lease.
+pub(crate) fn distributed_write_lease_ttl(resource: &ObjectKey) -> Duration {
+    if uses_short_object_write_lease(resource) {
+        DISTRIBUTED_OBJECT_WRITE_LEASE_TTL
+    } else {
+        rustfs_lock::fast_lock::DEFAULT_LOCK_TIMEOUT
+    }
+}
+
 #[async_trait::async_trait]
 impl crate::storage_api_contracts::namespace::NamespaceLocking for SetDisks {
     type Error = Error;
@@ -116,8 +126,7 @@ impl SetDisks {
         bucket: &str,
         object: &str,
     ) -> Result<Arc<rustfs_lock::NamespaceLockGuard>> {
-        let resource =
-            ObjectKey::with_version(bucket, object_name_disk_identity(object).as_ref(), self.delete_transaction_version());
+        let resource = self.delete_transaction_lock_key(bucket, object);
         let guard = self
             .namespace_lock_for_key(resource)
             .await
@@ -127,6 +136,11 @@ impl SetDisks {
         #[cfg(test)]
         super::delete_recovery::test_hooks::run_after_transaction_lock_acquired(bucket, object, &guard);
         Ok(Arc::new(guard))
+    }
+
+    /// This set's delete-transaction lock key for `object`.
+    pub(crate) fn delete_transaction_lock_key(&self, bucket: &str, object: &str) -> ObjectKey {
+        ObjectKey::with_version(bucket, object_name_disk_identity(object).as_ref(), self.delete_transaction_version())
     }
 
     fn delete_transaction_version(&self) -> Arc<str> {

@@ -14046,8 +14046,14 @@ impl crate::storage_api_contracts::object::ObjectOperations for SetDisks {
         // Lock order: the caller's raw object lock, then this target set's
         // transaction key. The inner key remains distinct even when pool
         // client quorums overlap, and no_lock never bypasses journal ownership.
+        // A caller that took both keys in one lock round hands this set's key
+        // over; a key for another set is ignored.
+        let prepared_transaction_lock = opts.prepared_delete_transaction_lock.take();
         let transaction_guard = if !is_meta_bucketname(bucket) && (!opts.delete_prefix || opts.delete_prefix_object) {
-            let guard = self.acquire_delete_transaction_lock(bucket, object).await?;
+            let guard = match prepared_transaction_lock {
+                Some(prepared) if prepared.key == self.delete_transaction_lock_key(bucket, object) => prepared.guard,
+                _ => self.acquire_delete_transaction_lock(bucket, object).await?,
+            };
             opts.add_namespace_lock_guard(&guard);
             Some(guard)
         } else {

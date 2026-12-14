@@ -596,6 +596,22 @@ impl Drop for LocalCommitQueueGuard {
     }
 }
 
+/// Object write guard and its local queue slot for one single-key DELETE,
+/// with the delete-transaction guard when both were taken in one lock round.
+pub(crate) type FusedDeleteLocksResult = std::result::Result<
+    (
+        NamespaceLockGuard,
+        Option<LocalCommitQueueGuard>,
+        Option<crate::object_api::PreparedDeleteTransactionLock>,
+    ),
+    rustfs_lock::error::LockError,
+>;
+
+/// Budget of the one-round attempt at both single-key DELETE locks. It is the
+/// longest a holder that takes the keys in order can wait behind a key this
+/// attempt was granted alone.
+const FUSED_DELETE_LOCKS_ATTEMPT: Duration = Duration::from_millis(100);
+
 struct ObjectLockDiagGuard {
     /// Declared before `local_queue_guard` so Rust's field-drop order initiates
     /// distributed lock release (`DistributedLockGuard::drop`) before waking the
@@ -6055,6 +6071,79 @@ impl SetDisks {
                 Err(err)
             }
         }
+    }
+
+    /// Single-key DELETE locks: the raw object write lock `ns_lock` that
+    /// `ECStore` takes through this set, and `target`'s delete-transaction
+    /// lock. In order they cost two canonical quorum rounds. When both keys
+    /// share one multi-voter domain and no local writer of the same key is
+    /// queued, one batch first tries to take both in a single round, each key
+    /// with the lease of its single-key path.
+    ///
+    /// That attempt is all or nothing and bounded by
+    /// [`FUSED_DELETE_LOCKS_ATTEMPT`]: a key granted without the other is
+    /// released, and the raw lock is then taken alone, as before, leaving the
+    /// transaction lock to `target` in the usual order. So a holder that takes
+    /// the keys in order waits at most one attempt, and two batches never hold
+    /// one key each while waiting for the other.
+    pub(crate) async fn acquire_delete_write_locks_with_local_queue(
+        &self,
+        op: &'static str,
+        ns_lock: &NamespaceLockWrapper,
+        target: &SetDisks,
+        bucket: &str,
+        object: &str,
+        acquire_timeout: Duration,
+    ) -> FusedDeleteLocksResult {
+        if !ns_lock.is_multi_voter_distributed() || !self.shares_namespace_lock_domain(target).await {
+            let (guard, local_guard, _contended, _wait) =
+                self.acquire_write_lock_with_local_queue(op, ns_lock, acquire_timeout).await?;
+            return Ok((guard, local_guard, None));
+        }
+        let object_key = ns_lock.resource().clone();
+        let deadline = tokio::time::Instant::now() + acquire_timeout;
+        let (local_guard, local_contended) = if is_commit_lock_local_queue_enabled() {
+            let (local_guard, contended, _wait) = self
+                .commit_lock_wait_queue
+                .acquire(object_key.clone(), op, acquire_timeout, deadline)
+                .await?;
+            (Some(local_guard), contended)
+        } else {
+            (None, false)
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(rustfs_lock::error::LockError::timeout(object_key.to_string(), acquire_timeout));
+        }
+        if !local_contended {
+            let transaction_key = target.delete_transaction_lock_key(bucket, object);
+            let ttls = [
+                ops::locking::distributed_write_lease_ttl(&object_key),
+                ops::locking::distributed_write_lease_ttl(&transaction_key),
+            ];
+            let keys = [object_key, transaction_key];
+            let mut results = ns_lock
+                .get_write_locks_batch_with_ttls(&keys, &ttls, remaining.min(FUSED_DELETE_LOCKS_ATTEMPT))
+                .await
+                .into_iter();
+            if let (Some(Ok(object_guard)), Some(Ok(transaction_guard))) = (results.next(), results.next()) {
+                #[cfg(test)]
+                ops::delete_recovery::test_hooks::run_after_transaction_lock_acquired(bucket, object, &transaction_guard);
+                let [_, transaction_key] = keys;
+                let prepared = crate::object_api::PreparedDeleteTransactionLock {
+                    key: transaction_key,
+                    guard: Arc::new(transaction_guard),
+                };
+                return Ok((object_guard, local_guard, Some(prepared)));
+            }
+            // A key granted alone was dropped with the unmatched pair, which releases it.
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(rustfs_lock::error::LockError::timeout(ns_lock.resource().to_string(), acquire_timeout));
+        }
+        let guard = ns_lock.get_write_lock_with_contended_hint(remaining, true).await?;
+        Ok((guard, local_guard, None))
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -1566,6 +1566,19 @@ pub struct ObjectOptions {
     /// publish is fenced namespace-first and then by decommission capacity.
     #[doc(hidden)]
     pub decommission_capacity_admission: Option<Arc<crate::store::ECStore>>,
+    /// Delete-transaction lock that `ECStore` acquired in the same lock round
+    /// as the object write lock of a single-key DELETE. Only the set whose key
+    /// it covers adopts it. In-process only.
+    #[doc(hidden)]
+    pub prepared_delete_transaction_lock: Option<PreparedDeleteTransactionLock>,
+}
+
+/// A held delete-transaction lock and the key it covers.
+#[derive(Clone)]
+#[doc(hidden)]
+pub struct PreparedDeleteTransactionLock {
+    pub(crate) key: rustfs_lock::ObjectKey,
+    pub(crate) guard: Arc<rustfs_lock::NamespaceLockGuard>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1720,6 +1733,7 @@ impl std::fmt::Debug for ObjectOptions {
             .field("capacity_scope_token", &self.capacity_scope_token)
             .field("quota_admission", &self.quota_admission)
             .field("tier_delete_journal_api", &self.tier_delete_journal_api.is_some())
+            .field("prepared_delete_transaction_lock", &self.prepared_delete_transaction_lock.is_some())
             .finish()
     }
 }

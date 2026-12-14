@@ -181,6 +181,18 @@ impl NamespaceLockWrapper {
     ) -> Vec<std::result::Result<NamespaceLockGuard, crate::error::LockError>> {
         self.lock.acquire_write_locks_batch(resources, &self.owner, timeout).await
     }
+
+    /// [`Self::get_write_locks_batch`] with one distributed write lease per resource.
+    pub async fn get_write_locks_batch_with_ttls(
+        &self,
+        resources: &[ObjectKey],
+        ttls: &[Duration],
+        timeout: Duration,
+    ) -> Vec<std::result::Result<NamespaceLockGuard, crate::error::LockError>> {
+        self.lock
+            .acquire_write_locks_batch_with_ttls(resources, ttls, &self.owner, timeout)
+            .await
+    }
 }
 
 impl NamespaceLockGuard {
@@ -591,6 +603,26 @@ impl NamespaceLock {
                 .into_iter()
                 .map(|result| result.map(NamespaceLockGuard::Fast))
                 .collect(),
+        }
+    }
+
+    /// [`Self::acquire_write_locks_batch`] with one distributed write lease per
+    /// resource. Local locks keep their default lease.
+    pub async fn acquire_write_locks_batch_with_ttls(
+        &self,
+        resources: &[ObjectKey],
+        ttls: &[Duration],
+        owner: &str,
+        timeout: Duration,
+    ) -> Vec<std::result::Result<NamespaceLockGuard, crate::error::LockError>> {
+        match self {
+            Self::Distributed(lock) => lock
+                .acquire_guard_batch_with_ttls(resources, owner, timeout, ttls)
+                .await
+                .into_iter()
+                .map(|result| result.map(NamespaceLockGuard::Standard))
+                .collect(),
+            Self::Local(_) => self.acquire_write_locks_batch(resources, owner, timeout).await,
         }
     }
 

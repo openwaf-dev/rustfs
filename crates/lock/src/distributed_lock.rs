@@ -2194,6 +2194,36 @@ impl DistributedLock {
         timeout: Duration,
         ttl: Duration,
     ) -> Vec<Result<DistributedLockGuard>> {
+        self.acquire_guard_batch_inner(resources, owner, timeout, |_| ttl).await
+    }
+
+    /// [`Self::acquire_guard_batch`] with one write lease per resource, so a
+    /// batch can mix short object leases with longer control leases. A
+    /// `ttls` slice that does not match `resources` fails every key.
+    pub async fn acquire_guard_batch_with_ttls(
+        &self,
+        resources: &[ObjectKey],
+        owner: &str,
+        timeout: Duration,
+        ttls: &[Duration],
+    ) -> Vec<Result<DistributedLockGuard>> {
+        if ttls.len() != resources.len() {
+            return resources
+                .iter()
+                .map(|_| Err(LockError::internal("batch lease count does not match its resources")))
+                .collect();
+        }
+        self.acquire_guard_batch_inner(resources, owner, timeout, |key| ttls[key])
+            .await
+    }
+
+    async fn acquire_guard_batch_inner(
+        &self,
+        resources: &[ObjectKey],
+        owner: &str,
+        timeout: Duration,
+        ttl_of: impl Fn(usize) -> Duration,
+    ) -> Vec<Result<DistributedLockGuard>> {
         let entered = self.runtime.now_instant();
         let deadline = entered.checked_add(timeout).unwrap_or(entered);
         if resources.is_empty() {
@@ -2279,7 +2309,7 @@ impl DistributedLock {
                         .runtime
                         .new_lock_request(resources[single_key].clone(), LockType::Exclusive, owner)
                         .with_acquire_timeout(remaining)
-                        .with_ttl(ttl);
+                        .with_ttl(ttl_of(single_key));
                     results[single_key] = Some(match self.acquire_guard(&single_req).await {
                         Ok(Some(guard)) => Ok(guard),
                         Ok(None) => Err(LockError::QuorumNotReached {
@@ -2309,7 +2339,7 @@ impl DistributedLock {
                         self.runtime
                             .new_lock_request(resource.clone(), LockType::Exclusive, owner)
                             .with_acquire_timeout(wait)
-                            .with_ttl(ttl)
+                            .with_ttl(ttl_of(key))
                     })
                 })
                 .collect();
@@ -2440,7 +2470,6 @@ impl DistributedLock {
                     reply.elapsed,
                 ));
                 let client = self.clients[reply.peer_index].clone();
-                let valid_until = reply.started.checked_add(ttl).unwrap_or(reply.started);
                 let mut outcomes = reply.outcomes.into_iter();
                 let mut redundant = Vec::new();
                 let mut uncertain = Vec::new();
@@ -2453,7 +2482,7 @@ impl DistributedLock {
                                 write_lease: None,
                                 lock_id: request.lock_id.clone(),
                                 client: client.clone(),
-                                valid_until,
+                                valid_until: reply.started.checked_add(ttl_of(key)).unwrap_or(reply.started),
                                 cache_fence_stamp,
                             };
                             if results[key].is_some() {
@@ -2496,8 +2525,8 @@ impl DistributedLock {
                             self.runtime.clone(),
                         );
                         let heartbeat = LockHeartbeatConfig {
-                            ttl,
-                            interval: derive_refresh_interval(entries.len(), ttl, None),
+                            ttl: ttl_of(key),
+                            interval: derive_refresh_interval(entries.len(), ttl_of(key), None),
                             refresh_quorum: required_quorum,
                             owner: owner.to_owned(),
                             owner_incarnation: None,

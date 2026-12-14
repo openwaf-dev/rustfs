@@ -3797,6 +3797,21 @@ impl ECStore {
         bucket: &str,
         object: &str,
     ) -> Result<ObjectLockDiagGuard> {
+        self.acquire_object_write_lock_with_delete_transaction(op, bucket, object, false)
+            .await
+            .map(|(guard, _)| guard)
+    }
+
+    /// The object write lock, plus, when `delete_transaction` is set and the
+    /// single pool's target set shares the lock voters, that set's
+    /// delete-transaction lock taken in the same lock round.
+    async fn acquire_object_write_lock_with_delete_transaction(
+        &self,
+        op: &'static str,
+        bucket: &str,
+        object: &str,
+        delete_transaction: bool,
+    ) -> Result<(ObjectLockDiagGuard, Option<crate::object_api::PreparedDeleteTransactionLock>)> {
         let diag_enabled = is_object_lock_diag_enabled();
         let ns_lock = self.handle_new_ns_lock(bucket, object).await?;
         let acquire_start = Instant::now();
@@ -3806,13 +3821,28 @@ impl ECStore {
         }
         let timeout = get_lock_acquire_timeout();
         let mut attempt = ObjectLockAttempt::start(op, bucket, object, None, &ns_lock, "write", timeout);
+        let mut prepared_transaction = None;
         let (result, local_queue_guard) = if !self.single_pool() {
             (ns_lock.get_write_lock_extending(timeout, &[]).await, None)
         } else if op == "delete_object"
             && let Some(fixed_set) = self.pools.first().and_then(|pool| pool.disk_set.first())
         {
-            match fixed_set.acquire_write_lock_with_local_queue(op, &ns_lock, timeout).await {
-                Ok((guard, local_guard, _contended, _wait)) => (Ok(guard), local_guard),
+            let acquired = if delete_transaction {
+                let target = self.pools[0].get_disks_by_key(object);
+                fixed_set
+                    .acquire_delete_write_locks_with_local_queue(op, &ns_lock, &target, bucket, object, timeout)
+                    .await
+            } else {
+                fixed_set
+                    .acquire_write_lock_with_local_queue(op, &ns_lock, timeout)
+                    .await
+                    .map(|(guard, local_guard, _contended, _wait)| (guard, local_guard, None))
+            };
+            match acquired {
+                Ok((guard, local_guard, prepared)) => {
+                    prepared_transaction = prepared;
+                    (Ok(guard), local_guard)
+                }
                 Err(err) => (Err(err), None),
             }
         } else {
@@ -3831,7 +3861,7 @@ impl ECStore {
             diag_enabled,
         );
 
-        Ok(ObjectLockDiagGuard::new(
+        let guard = ObjectLockDiagGuard::new(
             guard,
             diag_enabled,
             op,
@@ -3842,7 +3872,33 @@ impl ECStore {
         )
         .with_local_queue_guard(local_queue_guard)
         .with_attempt(attempt)
-        .with_write_key(bucket, object))
+        .with_write_key(bucket, object);
+        Ok((guard, prepared_transaction))
+    }
+
+    /// [`Self::acquire_object_write_lock_if_needed`] for a single-key DELETE:
+    /// in one pool, also takes the target set's delete-transaction lock in the
+    /// same lock round and hands it to that set through `opts`.
+    async fn acquire_delete_object_write_locks_if_needed(
+        &self,
+        bucket: &str,
+        object: &str,
+        opts: &mut ObjectOptions,
+    ) -> Result<Option<ObjectLockDiagGuard>> {
+        if opts.no_lock {
+            return Ok(None);
+        }
+        // These are the requests whose set takes the transaction lock.
+        let delete_transaction = !is_meta_bucketname(bucket) && !opts.delete_prefix && !opts.data_movement;
+        let (guard, prepared) = self
+            .acquire_object_write_lock_with_delete_transaction("delete_object", bucket, object, delete_transaction)
+            .await?;
+        guard.add_namespace_lock_fence(opts);
+        opts.no_lock = true;
+        opts.write_completion = crate::object_api::WriteCompletion::TailDrained;
+        opts.prepared_delete_transaction_lock = prepared;
+
+        Ok(Some(guard))
     }
 
     async fn acquire_object_write_lock_if_needed(
@@ -6360,7 +6416,7 @@ impl ECStore {
         }
 
         let _object_lock_guard = if opts.expected_current_version_id.is_none() {
-            self.acquire_object_write_lock_if_needed("delete_object", bucket, object, &mut opts)
+            self.acquire_delete_object_write_locks_if_needed(bucket, object, &mut opts)
                 .await?
         } else {
             None
@@ -16506,6 +16562,265 @@ mod tests {
         })
         .await
         .expect("overlapping quorums must not wait on their own grants");
+    }
+
+    /// A local lock voter that records the keys of every acquisition call and
+    /// the keys it granted. Batch items are granted one by one, as the local
+    /// client does, so a test can act while one item of a batch still waits.
+    #[derive(Debug)]
+    struct AcquireCallRecorder {
+        inner: rustfs_lock::LocalClient,
+        calls: std::sync::Mutex<Vec<Vec<rustfs_lock::ObjectKey>>>,
+        granted: std::sync::Mutex<Vec<rustfs_lock::ObjectKey>>,
+        granted_changed: tokio::sync::Notify,
+    }
+
+    impl AcquireCallRecorder {
+        fn new() -> Self {
+            Self {
+                inner: rustfs_lock::LocalClient::with_manager(Arc::new(rustfs_lock::GlobalLockManager::Enabled(Arc::new(
+                    rustfs_lock::FastObjectLockManager::new(),
+                )))),
+                calls: std::sync::Mutex::new(Vec::new()),
+                granted: std::sync::Mutex::new(Vec::new()),
+                granted_changed: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn record(&self, requests: &[rustfs_lock::LockRequest]) {
+            self.calls
+                .lock()
+                .expect("acquire call log")
+                .push(requests.iter().map(|request| request.resource.clone()).collect());
+        }
+
+        fn record_grant(&self, key: &rustfs_lock::ObjectKey) {
+            self.granted.lock().expect("grant log").push(key.clone());
+            self.granted_changed.notify_waiters();
+        }
+
+        /// Drains the call log and returns the calls that carried any of `keys`.
+        fn take_calls_with(&self, keys: &[&rustfs_lock::ObjectKey]) -> Vec<Vec<rustfs_lock::ObjectKey>> {
+            std::mem::take(&mut *self.calls.lock().expect("acquire call log"))
+                .into_iter()
+                .filter(|call| call.iter().any(|key| keys.contains(&key)))
+                .collect()
+        }
+
+        async fn wait_granted(&self, key: &rustfs_lock::ObjectKey) {
+            loop {
+                let changed = self.granted_changed.notified();
+                if self.granted.lock().expect("grant log").contains(key) {
+                    return;
+                }
+                changed.await;
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl rustfs_lock::LockClient for AcquireCallRecorder {
+        async fn acquire_lock(&self, request: &rustfs_lock::LockRequest) -> rustfs_lock::Result<rustfs_lock::LockResponse> {
+            self.record(std::slice::from_ref(request));
+            let response = self.inner.acquire_lock(request).await;
+            if response.as_ref().is_ok_and(rustfs_lock::LockResponse::is_success) {
+                self.record_grant(&request.resource);
+            }
+            response
+        }
+
+        async fn acquire_locks_batch_until(
+            &self,
+            requests: &[rustfs_lock::LockRequest],
+            deadline: tokio::time::Instant,
+        ) -> Vec<rustfs_lock::BatchAcquireOutcome> {
+            self.record(requests);
+            futures::future::join_all(requests.iter().map(|request| async move {
+                let mut outcome = self
+                    .inner
+                    .acquire_locks_batch_until(std::slice::from_ref(request), deadline)
+                    .await;
+                let outcome = outcome.pop().expect("one outcome per request");
+                if matches!(outcome, rustfs_lock::BatchAcquireOutcome::Granted { .. }) {
+                    self.record_grant(&request.resource);
+                }
+                outcome
+            }))
+            .await
+        }
+
+        async fn release(&self, id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+            self.inner.release(id).await
+        }
+
+        async fn cleanup_grant(&self, id: &rustfs_lock::LockId) -> rustfs_lock::Result<rustfs_lock::LockCleanupOutcome> {
+            self.inner.cleanup_grant(id).await
+        }
+
+        async fn release_locks_batch(&self, ids: &[rustfs_lock::LockId]) -> rustfs_lock::Result<Vec<bool>> {
+            self.inner.release_locks_batch(ids).await
+        }
+
+        async fn refresh(&self, id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+            self.inner.refresh(id).await
+        }
+
+        async fn force_release(&self, id: &rustfs_lock::LockId) -> rustfs_lock::Result<bool> {
+            self.inner.force_release(id).await
+        }
+
+        async fn check_status(&self, id: &rustfs_lock::LockId) -> rustfs_lock::Result<Option<rustfs_lock::LockInfo>> {
+            self.inner.check_status(id).await
+        }
+
+        async fn list_lock_leases(&self) -> Vec<rustfs_lock::LockLeaseInfo> {
+            self.inner.list_lock_leases().await
+        }
+
+        async fn get_stats(&self) -> rustfs_lock::Result<rustfs_lock::LockStats> {
+            self.inner.get_stats().await
+        }
+
+        async fn close(&self) -> rustfs_lock::Result<()> {
+            self.inner.close().await
+        }
+
+        async fn is_online(&self) -> bool {
+            self.inner.is_online().await
+        }
+
+        async fn is_local(&self) -> bool {
+            self.inner.is_local().await
+        }
+    }
+
+    /// A single-pool store over four local disks whose fixed set votes through
+    /// four recorded local lock clients.
+    async fn single_pool_store_with_recorded_voters(
+        ctx: &Arc<crate::runtime::instance::InstanceContext>,
+    ) -> (Vec<tempfile::TempDir>, Arc<ECStore>, Vec<Arc<AcquireCallRecorder>>) {
+        let (dirs, set) = make_local_set_disks_with_ctx(4, 2, Arc::clone(ctx)).await;
+        let mut store = new_prepared_reader_test_store_with_ctx(&[set], Arc::clone(ctx)).await;
+        let voters: Vec<Arc<AcquireCallRecorder>> = (0..4).map(|_| Arc::new(AcquireCallRecorder::new())).collect();
+        let pool = Arc::make_mut(&mut store.pools[0]);
+        let mut fixed = (*pool.disk_set[0]).clone();
+        fixed.lockers = voters
+            .iter()
+            .map(|voter| Arc::clone(voter) as Arc<dyn rustfs_lock::LockClient>)
+            .collect();
+        pool.disk_set[0] = Arc::new(fixed);
+        let store = Arc::new(store);
+        crate::bucket::metadata_sys::init_bucket_metadata_sys(Arc::clone(&store), Vec::new()).await;
+        (dirs, store, voters)
+    }
+
+    async fn seed_distributed_delete(
+        ctx: &Arc<crate::runtime::instance::InstanceContext>,
+        store: &ECStore,
+        bucket: &str,
+        object: &str,
+    ) -> (rustfs_lock::ObjectKey, rustfs_lock::ObjectKey) {
+        store
+            .handle_make_bucket(bucket, &MakeBucketOptions::default())
+            .await
+            .expect("create the bucket");
+        store
+            .put_object(
+                bucket,
+                object,
+                &mut PutObjReader::from_vec(b"delete lock round".to_vec()),
+                &ObjectOptions::default(),
+            )
+            .await
+            .expect("seed the object");
+        ctx.update_erasure_type(SetupType::DistErasure).await;
+        let transaction_key = store.pools[0]
+            .get_disks_by_key(object)
+            .delete_transaction_lock_key(bucket, object);
+        (rustfs_lock::ObjectKey::new(bucket, object), transaction_key)
+    }
+
+    async fn assert_object_deleted(store: &ECStore, bucket: &str, object: &str) {
+        let err = store
+            .get_object_info(bucket, object, &ObjectOptions::default())
+            .await
+            .expect_err("the object is gone");
+        assert!(is_err_object_not_found(&err), "unexpected lookup error: {err:?}");
+    }
+
+    /// rustfs#9888: the object write lock and the delete-transaction lock of
+    /// a single-key DELETE reach every voter in one acquisition call, not in
+    /// two canonical rounds one after the other.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn distributed_single_key_delete_takes_object_and_transaction_locks_in_one_round() {
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, store, voters) = single_pool_store_with_recorded_voters(&ctx).await;
+        let (bucket, object) = ("delete-one-lock-round", "object.bin");
+        let (object_key, transaction_key) = seed_distributed_delete(&ctx, &store, bucket, object).await;
+        for voter in &voters {
+            voter.take_calls_with(&[]);
+        }
+
+        tokio::time::timeout(Duration::from_secs(10), store.delete_object(bucket, object, ObjectOptions::default()))
+            .await
+            .expect("the delete must not wait on its own grants")
+            .expect("delete the object");
+
+        for (index, voter) in voters.iter().enumerate() {
+            assert_eq!(
+                voter.take_calls_with(&[&object_key, &transaction_key]),
+                vec![vec![object_key.clone(), transaction_key.clone()]],
+                "voter {index} must receive the object and transaction locks of one DELETE in one call"
+            );
+        }
+        assert_object_deleted(&store, bucket, object).await;
+    }
+
+    /// A holder that takes the object lock and then the transaction lock, in
+    /// the documented order, must not wait behind a DELETE whose one-round
+    /// attempt was granted only the transaction key: the DELETE gives that key
+    /// back and waits for the object lock alone.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn distributed_delete_returns_a_transaction_lock_granted_without_its_object_lock() {
+        let ctx = Arc::new(crate::runtime::instance::InstanceContext::new());
+        let (_dirs, store, voters) = single_pool_store_with_recorded_voters(&ctx).await;
+        let (bucket, object) = ("delete-lock-order", "object.bin");
+        let (object_key, transaction_key) = seed_distributed_delete(&ctx, &store, bucket, object).await;
+        let ordered_holder = rustfs_lock::NamespaceLock::with_clients_and_quorum(
+            "ordered-holder".to_string(),
+            voters
+                .iter()
+                .map(|voter| Arc::clone(voter) as Arc<dyn rustfs_lock::LockClient>)
+                .collect(),
+            3,
+        );
+        let held_object = ordered_holder
+            .get_write_lock(object_key.clone(), "ordered-holder", Duration::from_secs(5))
+            .await
+            .expect("the ordered holder takes the object lock first");
+
+        let delete_store = Arc::clone(&store);
+        let delete = tokio::spawn(async move { delete_store.delete_object(bucket, object, ObjectOptions::default()).await });
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            futures::future::join_all(voters.iter().map(|voter| voter.wait_granted(&transaction_key))),
+        )
+        .await
+        .expect("the DELETE's one-round attempt is granted the free transaction key");
+
+        let held_transaction = ordered_holder
+            .get_write_lock(transaction_key.clone(), "ordered-holder", Duration::from_secs(2))
+            .await
+            .expect("the DELETE must give back a transaction lock it holds without the object lock");
+        drop(held_transaction);
+        drop(held_object);
+
+        tokio::time::timeout(Duration::from_secs(10), delete)
+            .await
+            .expect("the DELETE takes both locks in order once the holder is done")
+            .expect("the delete task must not panic")
+            .expect("delete the object");
+        assert_object_deleted(&store, bucket, object).await;
     }
 
     async fn assert_delete_excludes_recovery_across_pool_lock_domains(topology: &str, batch: bool) {
